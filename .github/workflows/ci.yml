@@ -1,0 +1,100 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: build & smoke (py${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.12"]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+
+      - name: Install (CPU torch)
+        # The default torch wheel pulls in CUDA and blows past the runner's disk
+        # quota; the cpu index serves a slim build that is plenty for a smoke run.
+        run: |
+          python -m pip install --upgrade pip
+          pip install torch --index-url https://download.pytorch.org/whl/cpu
+          pip install -e .
+
+      - name: Import smoke
+        run: |
+          python - <<'PY'
+          import scflow
+          from scflow.metrics import REGISTRY, available_metrics, get_metric
+          from scflow.rl.algorithms import available_algorithms
+
+          print("scflow", scflow.__version__)
+          print("metrics:", available_metrics())
+          print("algorithms:", available_algorithms())
+
+          assert REGISTRY, "metric registry is empty"
+          for name in available_metrics():
+              metric = get_metric(name)
+              assert metric.name == name
+              # every metric must declare a direction and be constructible
+              assert isinstance(metric.higher_is_better, bool)
+              print(f"  {metric!r}")
+          PY
+
+      - name: Metric contract
+        # Exercises the base class end to end on synthetic data: prepare_target,
+        # compute, the reward sign convention, and the gradient guard.
+        run: |
+          python - <<'PY'
+          import torch
+          from scflow.metrics import get_metric
+
+          torch.manual_seed(0)
+          target = torch.randn(64, 32)
+          pred = torch.randn(48, 32)
+
+          ed = get_metric("edistance")
+          ctx = ed.prepare_target(target)
+          result = ed.compute(pred, ctx)
+          assert result.valid and torch.isfinite(torch.tensor(result.value))
+          # lower-is-better => reward is the negated value
+          assert abs(ed.reward(pred, ctx) + result.value) < 1e-4
+
+          # differentiable path
+          p = pred.clone().requires_grad_(True)
+          ed.loss(p, ctx).backward()
+          assert p.grad is not None and torch.isfinite(p.grad).all()
+
+          auprc = get_metric("auprc")
+          assert not auprc.supports_gradient
+          try:
+              auprc.loss(pred, auprc.prepare_target(target, pred))
+          except NotImplementedError:
+              pass
+          else:
+              raise AssertionError("AuprcMetric.loss should refuse to run")
+          print("metric contract OK")
+          PY
+
+      - name: CLI surface
+        run: |
+          scflow --help
+          scflow metrics
+          scflow train --help
+          scflow rl tune --help
+          scflow rl apply --help
+          python -m scflow.rl.apply --help
